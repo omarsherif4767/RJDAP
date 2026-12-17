@@ -1,0 +1,35 @@
+date: 2026-12-09T01:55:27
+os: Windows-11-10.0.26300-SP0
+python: 3.13.14 (C:\Users\Omars\AppData\Local\Microsoft\WindowsApps\PythonSoftwareFoundation.Python.3.13_qbz5n2kfra8p0\python.exe)
+matplotlib: 3.10.9
+capture tool: C:\Program Files\Wireshark\dumpcap.exe
+impairment: proxy
+command: run_experiments.py --base-port 7300 --out results
+arguments: {"phases": ["2"], "scenarios": ["baseline", "crash", "loss10", "delay150", "loss05", "loss15", "loss20"], "repeat": 5, "tasks": 1000, "range_size": 10000, "targets": 16, "seed": 7, "impairment": "proxy", "server_port": 9500, "base_port": 7300, "pcap": "auto", "pcap_runs": 2, "crash_replacement": false, "timeout": 600.0, "out": "results", "quick": false}
+
+Linux netem command of every scenario (remove with: sudo tc qdisc del dev lo root):
+  baseline  (no qdisc)
+  crash     (no qdisc); worker process 'Client 1' is hard-killed (SIGKILL / TerminateProcess) after 25% of tasks
+  loss05    sudo tc qdisc add dev lo root netem loss 5%
+  loss10    sudo tc qdisc add dev lo root netem loss 10%
+  loss15    sudo tc qdisc add dev lo root netem loss 15%
+  loss20    sudo tc qdisc add dev lo root netem loss 20%
+  delay150  sudo tc qdisc add dev lo root handle 1: prio && sudo tc qdisc add dev lo parent 1:3 handle 30: netem delay 150ms && sudo tc filter add dev lo protocol ip parent 1:0 prio 3 u32 match ip protocol 17 0xff match ip sport <SERVER_PORT> 0xffff flowid 1:3
+
+date: 2026-12-09T02:13:26
+os: Windows-11-10.0.26300-SP0
+python: 3.13.14 (C:\Users\Omars\AppData\Local\Microsoft\WindowsApps\PythonSoftwareFoundation.Python.3.13_qbz5n2kfra8p0\python.exe)
+matplotlib: 3.10.9
+capture tool: none (no pcap)
+impairment: proxy
+command: run_experiments.py --phases 1 2fixed --scenarios baseline crash loss10 delay150 --pcap off --base-port 8300 --out results
+arguments: {"phases": ["1", "2fixed"], "scenarios": ["baseline", "crash", "loss10", "delay150"], "repeat": 5, "tasks": 1000, "range_size": 10000, "targets": 16, "seed": 7, "impairment": "proxy", "server_port": 9500, "base_port": 8300, "pcap": "off", "pcap_runs": 2, "crash_replacement": false, "timeout": 600.0, "out": "results", "quick": false}
+
+Linux netem command of every scenario (remove with: sudo tc qdisc del dev lo root):
+  baseline  (no qdisc)
+  crash     (no qdisc); worker process 'Client 1' is hard-killed (SIGKILL / TerminateProcess) after 25% of tasks
+  loss05    sudo tc qdisc add dev lo root netem loss 5%
+  loss10    sudo tc qdisc add dev lo root netem loss 10%
+  loss15    sudo tc qdisc add dev lo root netem loss 15%
+  loss20    sudo tc qdisc add dev lo root netem loss 20%
+  delay150  sudo tc qdisc add dev lo root handle 1: prio && sudo tc qdisc add dev lo parent 1:3 handle 30: netem delay 150ms && sudo tc filter add dev lo protocol ip parent 1:0 prio 3 u32 match ip protocol 17 0xff match ip sport <SERVER_PORT> 0xffff flowid 1:3
