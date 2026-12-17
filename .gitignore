@@ -1,0 +1,6 @@
+__pycache__/
+*.pyc
+RJDAP/logs/
+# only the official results folder (used in the report) is kept
+RJDAP/results/*
+!RJDAP/results/20261209-015527_seed7/
