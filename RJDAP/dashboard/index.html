@@ -1,0 +1,182 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>RJDAP dashboard</title>
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<header>
+  <div class="brand"><b>RJDAP</b><span>Reliable Job Dispatch &amp; Aggregation Protocol</span></div>
+  <nav role="tablist" aria-label="Views">
+    <button role="tab" data-tab="live" aria-selected="true">Live run</button>
+    <button role="tab" data-tab="trace" aria-selected="false">Trace a task</button>
+    <button role="tab" data-tab="packets" aria-selected="false">Packets</button>
+    <button role="tab" data-tab="protocol" aria-selected="false">Protocol</button>
+    <button role="tab" data-tab="results" aria-selected="false">Results</button>
+  </nav>
+  <div id="status" role="status">Ready</div>
+</header>
+
+<main>
+<!-- ============================================================ live run -->
+<section id="live">
+  <div class="controls">
+    <div class="seg" id="scenarios" role="group" aria-label="Scenario"></div>
+    <label>Workload
+      <select id="workload">
+        <option value="200,100000" selected>200 tasks</option>
+        <option value="1000,10000">1000 tasks (full job)</option>
+        <option value="40,2000000">40 long tasks</option>
+      </select>
+    </label>
+    <label class="check"><input type="checkbox" id="adaptive" checked> Adaptive timeout</label>
+    <label>Playback
+      <select id="speed">
+        <option value="1">Real time</option>
+        <option value="0.1">Slow, 1/10</option>
+        <option value="0.03">Very slow, 1/30</option>
+      </select>
+    </label>
+    <span class="grow"></span>
+    <button id="pause" disabled aria-pressed="false">Pause</button>
+    <button id="stop" disabled>Stop</button>
+    <button id="start" class="primary">Start run</button>
+  </div>
+
+  <div class="livegrid">
+    <div class="stage">
+      <div class="topology" id="topology">
+        <canvas id="wires" aria-hidden="true"></canvas>
+        <div class="node server" id="server">
+          <h2>Server</h2>
+          <p>Command Hub</p>
+          <dl>
+            <dt>Waiting</dt><dd id="s-wait">0</dd>
+            <dt>In progress</dt><dd id="s-busy">0</dd>
+            <dt>Accepted</dt><dd id="s-done">0</dd>
+          </dl>
+        </div>
+        <div class="network">
+          <h2>UDP network</h2>
+          <label for="loss">Packet loss <output id="loss-out">0%</output></label>
+          <input type="range" id="loss" min="0" max="30" step="5" value="0">
+          <label for="delay">Server delay <output id="delay-out">0 ms</output></label>
+          <input type="range" id="delay" min="0" max="300" step="50" value="0">
+        </div>
+        <div class="workers" id="workers"></div>
+      </div>
+      <div class="legend" id="packet-legend"></div>
+
+      <div class="maphead">
+        <h2>Every task in the job</h2>
+        <div class="legend" id="task-legend"></div>
+      </div>
+      <canvas id="map" title="Click a task to trace it"></canvas>
+    </div>
+
+    <aside>
+      <div class="big"><span id="done">0</span><small id="total">of 200 tasks accepted</small></div>
+      <div class="bar"><i id="bar"></i></div>
+      <p id="elapsed">Press Start run to launch the server and four workers.</p>
+      <table class="counts"><tbody id="counts"></tbody></table>
+      <div class="feedhead"><h2>What is happening</h2>
+        <label class="check"><input type="checkbox" id="routine"> Routine events</label></div>
+      <ol id="feed"></ol>
+    </aside>
+  </div>
+</section>
+
+<!-- =============================================================== trace -->
+<section id="trace" hidden>
+  <div class="controls">
+    <label>Task <input type="number" id="trace-id" min="1" value="1"></label>
+    <span class="hint">Show me a task that:</span>
+    <div class="seg" id="examples"></div>
+  </div>
+  <div class="split">
+    <div>
+      <h2 id="trace-title"></h2>
+      <p id="trace-text" class="lead"></p>
+      <div class="scroll"><svg id="ladder" role="img" aria-label="Sequence diagram of the selected task"></svg></div>
+    </div>
+    <aside class="detail" id="trace-detail"></aside>
+  </div>
+</section>
+
+<!-- ============================================================= packets -->
+<section id="packets" hidden>
+  <div class="controls">
+    <label>Type <select id="f-type"><option value="">All types</option></select></label>
+    <label>Task <input type="number" id="f-task" min="1" placeholder="any"></label>
+    <label class="check"><input type="checkbox" id="f-lost"> Lost only</label>
+    <label class="check"><input type="checkbox" id="f-hb" checked> Hide heartbeats</label>
+    <span class="grow"></span>
+    <span class="hint" id="f-count"></span>
+    <button id="f-pause" aria-pressed="false">Pause list</button>
+  </div>
+  <div class="split">
+    <div class="scroll tall">
+      <table class="packets">
+        <thead><tr><th>Time</th><th>Direction</th><th>Type</th><th>Task</th><th>Attempt</th><th>Bytes</th><th>Outcome</th></tr></thead>
+        <tbody id="rows"></tbody>
+      </table>
+    </div>
+    <aside class="detail" id="packet-detail"></aside>
+  </div>
+</section>
+
+<!-- ============================================================ protocol -->
+<section id="protocol" hidden>
+  <h1>UDP can lose, delay or repeat packets. RJDAP still counts every task exactly once.</h1>
+  <p class="lead">The server splits one large hash search into tasks and sends them to four workers. Each worker
+    reports the numbers whose SHA-256 hash matches a target.</p>
+
+  <h2>Life of a task on the server</h2>
+  <div class="scroll"><svg id="states" viewBox="0 0 1100 190" role="img"
+    aria-label="Pending, assigned, completed. A failed assignment goes to reassignment pending and back to assigned"></svg></div>
+
+  <h2>How each failure is handled</h2>
+  <table class="plain">
+    <thead><tr><th>What goes wrong</th><th>How it is noticed</th><th>What RJDAP does</th></tr></thead>
+    <tbody>
+      <tr><td>A task never reaches the worker</td><td>No heartbeat confirms it within T_task: max(200 ms, 2 × mean RTT)</td><td>The server resends it up to 3 times, then gives it to another worker</td></tr>
+      <tr><td>A result is lost</td><td>The worker gets no ACK_RESULT within T_task</td><td>The worker resends the saved result, without computing it again</td></tr>
+      <tr><td>An acknowledgement is lost</td><td>The same result arrives a second time</td><td>The server acknowledges it again but does not count it</td></tr>
+      <tr><td>A worker crashes</td><td>No heartbeat for 1.5 s, which is three missed beats</td><td>Its task goes to another worker with a higher attempt number</td></tr>
+      <tr><td>An old worker answers late</td><td>The attempt number is not the current one</td><td>The result is acknowledged and ignored</td></tr>
+      <tr><td>A packet is corrupted</td><td>The CRC32 checksum does not match the payload</td><td>The packet is dropped, and normal retransmission recovers it</td></tr>
+    </tbody>
+  </table>
+
+  <h2>The 18-byte header on every packet</h2>
+  <div class="header18" id="header18"></div>
+  <p class="lead">Numbers are big-endian. A datagram is at most 512 bytes. A task with 16 target hashes needs a
+    522-byte payload, so it is sent as two fragments and rebuilt by the worker.</p>
+
+  <h2>Message types</h2>
+  <table class="plain">
+    <thead><tr><th>Code</th><th>Message</th><th>Direction</th><th>Purpose</th></tr></thead>
+    <tbody id="messages"></tbody>
+  </table>
+</section>
+
+<!-- ============================================================= results -->
+<section id="results" hidden>
+  <div class="controls">
+    <div class="seg" id="sets"></div>
+    <label>Measure <select id="metric"></select></label>
+  </div>
+  <h1 id="r-title">Loading the saved experiments</h1>
+  <p class="lead" id="r-text"></p>
+  <div id="bars"></div>
+  <p class="hint" id="r-note"></p>
+</section>
+</main>
+
+<footer><span>Team 13 · CSE361 Computer Networks</span><span>Live runs demonstrate the protocol. Measured timings are on the Results tab.</span></footer>
+<script src="app.js"></script>
+</body>
+</html>

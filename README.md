@@ -51,6 +51,7 @@ The full specification, including state machines and error handling, is in [`RJD
     ├── worker.py                Compute node
     ├── run_experiments.py       Experiment runner (loss/delay proxy, CSVs, plots)
     ├── run_experiments.sh       Experiment runner for Linux with tc/netem
+    ├── dashboard.py             Live dashboard (its page is in dashboard/)
     ├── test_all.py              Runs the complete test suite
     ├── tests/
     │   ├── test_rjdap.py        Unit tests
@@ -75,6 +76,22 @@ python test_all.py
 ```
 
 This runs the unit tests, the 1000-task baseline, and the four required scenarios (baseline, worker crash, 10 % loss, 150 ms delay) on a small workload, checking every acceptance criterion. It takes one to two minutes and ends with `ALL TESTS PASSED`.
+
+## Live dashboard
+
+```bash
+python dashboard.py
+```
+
+This opens a window that runs the real `server.py` and four real `worker.py` processes and shows every datagram between them. It needs only the standard library and a browser, and it does not change the server, the workers or the protocol.
+
+- **Live run** – start a scenario, change packet loss or delay while it runs, crash and restart workers. *Playback* replays the recorded events in slow motion, and *Pause* freezes the picture.
+- **Trace a task** – a sequence diagram of every datagram one task needed.
+- **Packets** – every datagram with its decoded header, payload and raw bytes.
+- **Protocol** – task states, failure handling, header layout and message types.
+- **Results** – the saved experiments from `results/`.
+
+Live runs are demonstrations. The measured timings come from `run_experiments.py`.
 
 ## Running manually
 
