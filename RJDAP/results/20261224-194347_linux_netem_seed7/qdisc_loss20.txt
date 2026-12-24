@@ -1,0 +1,1 @@
+qdisc netem 8004: root refcnt 2 limit 1000 loss 20% seed 2959299666726061139
