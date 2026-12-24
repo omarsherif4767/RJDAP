@@ -4,6 +4,9 @@
 #   sudo ./run_experiments.sh                 # 7 scenarios x 5 runs, pcap for runs 1-2
 #   sudo ./run_experiments.sh --quick         # small workload, 2 runs (fast check)
 #   sudo REPEAT=10 ./run_experiments.sh       # more runs
+#   sudo SCENARIOS="baseline crash loss10 delay150" ./run_experiments.sh   # only these
+#
+# Exit code: 0 if every run of every scenario passed its acceptance checks, 1 otherwise.
 #
 # Why sudo: tc needs root, and tcpdump needs root to write the pcap files.
 # Every scenario applies its qdisc, calls run_experiments.py with --impairment none
@@ -56,16 +59,28 @@ apply_scenario() {
     echo "### $1: $(tc qdisc show dev "$DEV" | tr '\n' ' ')"
 }
 
+SCENARIO_LIST="${SCENARIOS:-baseline crash loss10 delay150 loss05 loss15 loss20}"
+FAILED=()
 mkdir -p "$OUT"
-for scenario in baseline crash loss10 delay150 loss05 loss15 loss20; do
+for scenario in $SCENARIO_LIST; do
     apply_scenario "$scenario"
     tc qdisc show dev "$DEV" > "$OUT/qdisc_$scenario.txt"
-    "$PY" "$HERE/run_experiments.py" --impairment none --server-port "$SERVER_PORT" \
+    # keep going after a failed scenario (so the qdisc is cleared and the other
+    # scenarios still run), but remember it for the exit code
+    if ! "$PY" "$HERE/run_experiments.py" --impairment none --server-port "$SERVER_PORT" \
         --scenarios "$scenario" --repeat "$REPEAT" --seed "$SEED" --out "$OUT" \
-        ${EXTRA[@]+"${EXTRA[@]}"} || echo "!!! $scenario had a failed check (see runs.csv)"
+        ${EXTRA[@]+"${EXTRA[@]}"}; then
+        echo "!!! $scenario had a failed check (see runs.csv)"
+        FAILED+=("$scenario")
+    fi
     clear_qdisc
 done
 
 # results were written as root: give them back to the user who called sudo
 if [[ -n "${SUDO_USER:-}" ]]; then chown -R "$SUDO_USER": "$OUT"; fi
 echo "Done. Results in $OUT"
+if (( ${#FAILED[@]} )); then
+    echo "FAILED scenarios: ${FAILED[*]}" >&2
+    exit 1
+fi
+echo "ALL SCENARIOS PASSED"

@@ -86,7 +86,7 @@ def main():
         "workers exited cleanly": worker_codes == [0] * WORKER_COUNT,
         "packet logs written": packet_rows > 0,
     }
-    print("RJDAP PHASE 2 BASELINE TEST")
+    print("RJDAP BASELINE TEST")
     for name, ok in checks.items():
         print(f"  {'PASS' if ok else 'FAIL'}  {name}")
     print(f"  info: total_completion_time_s={metrics['total_completion_time_s']}, "

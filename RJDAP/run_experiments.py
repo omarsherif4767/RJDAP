@@ -30,7 +30,7 @@ Outputs: results/<name>/
       capture.pcap      runs 1-2 of each scenario (needs dumpcap or root tcpdump)
 
 Usage (from the RJDAP/ folder):
-  python run_experiments.py                     # phase 2, all scenarios, 5 repeats
+  python run_experiments.py                     # final protocol, all scenarios, 5 repeats
   python run_experiments.py --quick             # 200 tasks, 2 repeats: fast check
   python run_experiments.py --phases 2 2fixed --scenarios baseline crash loss10 delay150
   python run_experiments.py analyze results/<name>      # rebuild summary + plots only
@@ -55,32 +55,36 @@ import subprocess
 import sys
 import time
 
+from rjdap.protocol import configure_udp_socket
+
 HERE = Path(__file__).resolve().parent
 PYTHON = sys.executable
 WORKERS = 4
 CRASH_AT_FRACTION = 0.25
+QUICK_CRASH_RANGE_FACTOR = 50   # --quick crash runs hash 50x more numbers per task
 
+# Protocol versions that can be run -> extra server arguments.
+# (The saved results also hold phase "1" rows: the Phase 1 prototype, whose code is not here.)
 PHASES = {
-    # "2" = the final protocol; "2fixed" = the same code with the adaptive timeout switched off.
-    # ("1" = the Phase 1 prototype; it is only used when that older code is next to this folder.)
-    "2": {"dir": HERE, "server_args": [], "v2": True},
-    "2fixed": {"dir": HERE, "server_args": ["--fixed-timeout"], "v2": True},
-    "1": {"dir": HERE.parent / "Phase1", "server_args": [], "v2": False},
+    "2": [],                           # the final protocol
+    "2fixed": ["--fixed-timeout"],     # the same code with the adaptive timeout switched off
 }
+
+
+def _loss(percent):
+    return {"loss": percent / 100, "delay_ms": 0, "crash": False,
+            "netem": f"sudo tc qdisc add dev lo root netem loss {percent}%"}
+
+
 SCENARIOS = {
-    "baseline": {"loss": 0.00, "delay_ms": 0, "crash": False,
-                 "netem": "(no qdisc)"},
-    "crash": {"loss": 0.00, "delay_ms": 0, "crash": True,
+    "baseline": {"loss": 0, "delay_ms": 0, "crash": False, "netem": "(no qdisc)"},
+    "crash": {"loss": 0, "delay_ms": 0, "crash": True,
               "netem": "(no qdisc); worker process 'Client 1' is hard-killed (SIGKILL / TerminateProcess) after 25% of tasks"},
-    "loss05": {"loss": 0.05, "delay_ms": 0, "crash": False,
-               "netem": "sudo tc qdisc add dev lo root netem loss 5%"},
-    "loss10": {"loss": 0.10, "delay_ms": 0, "crash": False,
-               "netem": "sudo tc qdisc add dev lo root netem loss 10%"},
-    "loss15": {"loss": 0.15, "delay_ms": 0, "crash": False,
-               "netem": "sudo tc qdisc add dev lo root netem loss 15%"},
-    "loss20": {"loss": 0.20, "delay_ms": 0, "crash": False,
-               "netem": "sudo tc qdisc add dev lo root netem loss 20%"},
-    "delay150": {"loss": 0.00, "delay_ms": 150, "crash": False,
+    "loss05": _loss(5),
+    "loss10": _loss(10),
+    "loss15": _loss(15),
+    "loss20": _loss(20),
+    "delay150": {"loss": 0, "delay_ms": 150, "crash": False,
                  "netem": ("sudo tc qdisc add dev lo root handle 1: prio && "
                            "sudo tc qdisc add dev lo parent 1:3 handle 30: netem delay 150ms && "
                            "sudo tc filter add dev lo protocol ip parent 1:0 prio 3 u32 "
@@ -103,16 +107,6 @@ RUN_FIELDS = [
 
 
 # ============================================================ impairment proxy ===
-def configure_udp_socket(sock):
-    flag = getattr(socket, "SIO_UDP_CONNRESET", None)   # Windows only
-    if flag is not None:
-        try:
-            sock.ioctl(flag, False)
-        except (OSError, ValueError):
-            pass
-    return sock
-
-
 class ImpairmentProxy:
     """Windows-friendly stand-in for Linux tc/netem. Workers talk to the proxy:
 
@@ -120,8 +114,8 @@ class ImpairmentProxy:
         worker <--UDP-- proxy <--UDP-- server     (server outbound: + --server-delay-ms)
 
     = netem loss X%  /  netem delay 150ms on the server's outbound packets.
-    The random generator is seeded, so a run can be repeated exactly.
-    It never parses RJDAP, so it works for Phase 1 and Phase 2 alike."""
+    The random generator is seeded, so the sequence of drop decisions repeats; which
+    datagram each decision hits still depends on timing. It never parses RJDAP."""
 
     def __init__(self, listen_port, server_addr, loss, server_delay_ms, seed, stats_file=None):
         self.server_addr = server_addr
@@ -485,212 +479,181 @@ def stop_capture(capture):
 
 
 # --------------------------------------------------------------- one run ---
-def phase1_counts(server_text, worker_texts):
-    attempts = [int(a) for a in re.findall(r"\] TASK_DISPATCH Task_ID=\d+ .*?Attempt=(\d+)", server_text)]
-    sends = re.findall(r"\[WORKER (\d+)\] TASK_RESULT sent: Task_ID=(\d+), Attempt=(\d+)",
-                       "\n".join(worker_texts))
-    return {
-        "reassigned_task_count": sum(a >= 2 for a in attempts),
-        "duplicate_results_dropped": server_text.count("Duplicate result"),
-        "dispatch_retransmissions": server_text.count("Retransmitted TASK_DISPATCH"),
-        "result_retransmissions": len(sends) - len(set(sends)),
-        "stale_results_dropped": server_text.count("Stale/unmatched result"),
-        "worker_timeouts": server_text.count("timed out (T_worker)"),
-        "joins_rejected": server_text.count("Rejecting extra worker"),
-    }
-
-
 def read_csv_rows(path):
     with open(path, newline="", encoding="utf-8") as handle:
         return list(csv.DictReader(handle))
 
 
+def read_json(path):
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
+def watch_run(server, client1, run_dir, crash, args):
+    """Follow server.log until the server exits. Kills Client 1 in the crash scenario."""
+    started = time.monotonic()
+    seen = {"joined_at": started, "done_at": None, "killed_while_pending": False, "timed_out": False}
+    registered = accepted = 0
+    killed = False
+    partial_line = ""
+    with open(run_dir / "server.log", encoding="utf-8", errors="replace") as tail:
+        while True:
+            server_exited = server.poll() is not None      # checked BEFORE reading the last lines
+            *lines, partial_line = (partial_line + tail.read()).split("\n")
+            now = time.monotonic()
+            if registered < WORKERS:
+                registered += sum("Registered Worker_ID=" in line for line in lines)
+                if registered >= WORKERS:
+                    seen["joined_at"] = now
+            accepted += sum("Accepted Task_ID=" in line for line in lines)
+            if seen["done_at"] is None and accepted >= args.tasks:
+                seen["done_at"] = now
+            if crash and not killed and accepted >= args.tasks * CRASH_AT_FRACTION:
+                client1.kill()                             # hard kill, no goodbye
+                killed = True
+                seen["killed_while_pending"] = accepted < args.tasks
+                print(f"    hard-killed Client 1 at {now - started:.2f}s ({accepted} tasks accepted)",
+                      flush=True)
+            if server_exited:
+                return seen
+            if now - started > args.timeout:
+                seen["timed_out"] = True
+                return seen
+            # poll fast until the crash is injected, so the kill is not late
+            time.sleep(0.005 if crash and not killed else 0.05)
+
+
+def stop_process(process, wait_seconds=0):
+    """Give a process time to exit by itself, then terminate it. Returns its exit code."""
+    try:
+        return process.wait(timeout=wait_seconds)
+    except subprocess.TimeoutExpired:
+        process.terminate()
+        process.wait(timeout=5)
+        return "terminated"
+
+
+def measure(run_dir):
+    """Collect one run's measurements from the JSON / CSV files of its processes."""
+    server = read_json(run_dir / "server_metrics.json")
+    workers = [read_json(path) for path in run_dir.glob("worker*_stats.json")]   # a killed worker has none
+    executions = Counter(row["task_id"] for path in run_dir.glob("compute_worker*.csv")
+                         for row in read_csv_rows(path))
+    idle = [w["worker_idle_time_ms"] for w in workers]
+    row = {name: server[name] for name in (
+        "reassigned_task_count", "duplicate_results_dropped", "dispatch_retransmissions",
+        "stale_results_dropped", "worker_timeouts", "joins_rejected",
+        "dispatch_datagrams_sent", "all_targets_found")}
+    row.update({
+        "server_completion_time_s": server["total_completion_time_s"],
+        "worker_idle_time_ms": round(sum(idle), 1),
+        "worker_idle_time_ms_mean": round(sum(idle) / len(idle), 1) if idle else "",
+        "worker_compute_time_ms": round(sum(w["compute_ms"] for w in workers), 1),
+        "duplicate_executions": sum(n - 1 for n in executions.values()),
+        "result_retransmissions": sum(w["result_retransmissions"] for w in workers),
+        "packets_logged": sum(len(read_csv_rows(path)) for path in run_dir.glob("packets_*.csv")),
+        "results_abandoned": sum(w["results_abandoned"] for w in workers),
+        "max_sends_one_result": max((w["max_sends_one_result"] for w in workers), default=0),
+        "final_t_task_ms": max((w["final_t_task_ms"] for w in server["workers"]), default=""),
+    })
+    if (run_dir / "proxy_stats.json").exists():
+        proxy = read_json(run_dir / "proxy_stats.json")
+        row["proxy_dropped"] = proxy["dropped_to_server"] + proxy["dropped_to_worker"]
+        row["proxy_delayed"] = proxy["delayed"]
+    return row
+
+
+def failed_checks(scenario, row, accepted, seen, server_code, args):
+    """The acceptance criteria of the project description; returns the ones that failed."""
+    checks = {
+        "finished before timeout": not seen["timed_out"],
+        "every task accepted exactly once": sorted(accepted) == list(range(1, args.tasks + 1)),
+        "server exit code 0": server_code == 0,
+        "all targets found": row.get("all_targets_found") is True,
+    }
+    if scenario == "baseline":
+        checks["zero duplicate executions"] = row.get("duplicate_executions") == 0
+    if scenario == "crash":
+        checks["Client 1 hard-killed while tasks were pending"] = seen["killed_while_pending"]
+        checks["server detected worker timeout"] = row.get("worker_timeouts", 0) >= 1
+        checks["pending task(s) reassigned"] = row.get("reassigned_task_count", 0) >= 1
+    if scenario == "loss10":
+        checks["duplicate suppression triggered"] = row.get("duplicate_results_dropped", 0) >= 1
+    if scenario == "delay150":
+        checks["workers did not crash (clean exit)"] = row["workers_clean_exit"] == WORKERS
+        checks["no infinite retransmission"] = row.get("results_abandoned") == 0
+    return [name for name, ok in checks.items() if not ok]
+
+
 def run_one(phase, scenario, rep, seed, run_dir, ports, args, capture_tool):
-    cfg, scn = PHASES[phase], SCENARIOS[scenario]
+    """One run: start capture, server, proxy and 4 workers; wait; measure; check."""
+    scn = SCENARIOS[scenario]
     run_dir.mkdir(parents=True, exist_ok=True)
     server_port, proxy_port = ports
     use_proxy = args.impairment == "proxy"
-    worker_port = proxy_port if use_proxy else server_port
-    v2 = cfg["v2"]
-
-    server_cmd = [PYTHON, str(cfg["dir"] / "server.py"), "--host", "127.0.0.1",
-                  "--port", str(server_port), "--tasks", str(args.tasks),
-                  "--range-size", str(args.range_size), "--max-workers", str(WORKERS),
-                  *cfg["server_args"]]
-    if v2:
-        server_cmd += ["--targets", str(args.targets), "--seed", str(seed),
-                       "--metrics-file", str(run_dir / "server_metrics.json"),
-                       "--packet-log", str(run_dir / "packets_server.csv"),
-                       "--task-csv", str(run_dir / "tasks.csv")]
-    else:
-        server_cmd += ["--target", str(int(args.tasks * args.range_size * 0.77))]
-
-    def worker_cmd(i):
-        cmd = [PYTHON, str(cfg["dir"] / "worker.py"), "--server", "127.0.0.1",
-               "--port", str(worker_port), "--idle-exit-seconds", "30"]
-        if v2:
-            cmd += ["--packet-log", str(run_dir / f"packets_worker{i}.csv"),
-                    "--compute-log", str(run_dir / f"compute_worker{i}.csv"),
-                    "--stats-file", str(run_dir / f"worker{i}_stats.json")]
-        return cmd
-
+    # Quick crash runs: on a fast PC the 200-task job would finish before the server's
+    # 1.5 s T_worker can expire. A 50x larger range per task keeps the job running
+    # long enough for the kill, the timeout and the reassignment to be observed.
+    range_size = args.range_size * (QUICK_CRASH_RANGE_FACTOR if args.quick and scn["crash"] else 1)
     logs = []
 
-    def start(cmd, log_name):
+    def start(log_name, script, *arguments):
         log = open(run_dir / log_name, "w", encoding="utf-8")
         logs.append(log)
-        # cwd = script folder, so "from rjdap.protocol import ..." works
-        return subprocess.Popen(cmd, cwd=Path(cmd[1]).parent, stdout=log,
-                                stderr=subprocess.STDOUT, text=True)
+        return subprocess.Popen([PYTHON, str(HERE / script), *map(str, arguments)],
+                                cwd=HERE, stdout=log, stderr=subprocess.STDOUT)
 
     capture = None
     pcap_path = run_dir / "capture.pcap"
     if capture_tool and rep <= args.pcap_runs:
-        capture = start_capture(capture_tool, [server_port, proxy_port] if use_proxy else [server_port],
-                                pcap_path, run_dir / "capture.log")
+        capture = start_capture(capture_tool, sorted(set(ports)), pcap_path, run_dir / "capture.log")
 
-    label = f"{scenario} / phase {phase} / run {rep} (seed {seed})"
-    print(f"--> {label}", flush=True)
-    server = start(server_cmd, "server.log")
+    print(f"--> {scenario} / phase {phase} / run {rep} (seed {seed})", flush=True)
+    server = start("server.log", "server.py", "--host", "127.0.0.1", "--port", server_port,
+                   "--tasks", args.tasks, "--range-size", range_size, "--max-workers", WORKERS,
+                   "--targets", args.targets, "--seed", seed,
+                   "--metrics-file", run_dir / "server_metrics.json",
+                   "--packet-log", run_dir / "packets_server.csv",
+                   "--task-csv", run_dir / "tasks.csv", *PHASES[phase])
     time.sleep(0.4)
     proxy = None
     if use_proxy:
-        proxy = start([PYTHON, str(HERE / "run_experiments.py"), "proxy", "--listen-port", str(proxy_port),
-                       "--server-port", str(server_port), "--loss", str(scn["loss"]),
-                       "--server-delay-ms", str(scn["delay_ms"]), "--seed", str(seed),
-                       "--stats-file", str(run_dir / "proxy_stats.json")], "proxy.log")
+        proxy = start("proxy.log", "run_experiments.py", "proxy", "--listen-port", proxy_port,
+                      "--server-port", server_port, "--loss", scn["loss"],
+                      "--server-delay-ms", scn["delay_ms"], "--seed", seed,
+                      "--stats-file", run_dir / "proxy_stats.json")
         time.sleep(0.3)
-    workers = [start(worker_cmd(i), f"worker{i}.log") for i in range(1, WORKERS + 1)]
-    t0 = time.monotonic()
+    workers = [start(f"worker{i}.log", "worker.py", "--server", "127.0.0.1",
+                     "--port", proxy_port if use_proxy else server_port, "--idle-exit-seconds", 30,
+                     "--packet-log", run_dir / f"packets_worker{i}.csv",
+                     "--compute-log", run_dir / f"compute_worker{i}.csv",
+                     "--stats-file", run_dir / f"worker{i}_stats.json")
+               for i in range(1, WORKERS + 1)]
 
-    killed = None
-    all_joined_at = done_at = None
-    timed_out = False
-    accepted_seen = registered_seen = 0
-    pending_text = ""
-    with open(run_dir / "server.log", "r", encoding="utf-8", errors="replace") as tail:
-        while True:
-            pending_text += tail.read()
-            *lines, pending_text = pending_text.split("\n")
-            accepted_seen += sum("Accepted Task_ID=" in line for line in lines)
-            registered_seen += sum("Registered Worker_ID=" in line for line in lines)
-            now = time.monotonic()
-            if all_joined_at is None and registered_seen >= WORKERS:
-                all_joined_at = now
-            if done_at is None and accepted_seen >= args.tasks:
-                done_at = now
-            if scn["crash"] and killed is None and accepted_seen >= args.tasks * CRASH_AT_FRACTION:
-                workers[0].kill()                    # "Client 1": hard kill, no goodbye
-                killed = now
-                print(f"    hard-killed Client 1 at {now - t0:.2f}s ({accepted_seen} tasks accepted)",
-                      flush=True)
-                if args.crash_replacement:
-                    time.sleep(1.0)
-                    workers.append(start(worker_cmd(5), "worker5.log"))
-            if server.poll() is not None and done_at is not None:
-                break
-            if server.poll() is not None:
-                pending_text += tail.read()
-                accepted_seen += pending_text.count("Accepted Task_ID=")
-                if accepted_seen >= args.tasks:
-                    done_at = time.monotonic()
-                break
-            if now - t0 > args.timeout:
-                timed_out = True
-                break
-            time.sleep(0.05)
+    seen = watch_run(server, workers[0], run_dir, scn["crash"], args)
 
-    # Phase 2 workers exit on JOB_COMPLETE; give them a moment, then clean up.
-    worker_codes = []
-    for index, process in enumerate(workers):
-        if killed is not None and index == 0:
-            process.wait()
-            worker_codes.append("killed")
-            continue
-        try:
-            worker_codes.append(process.wait(timeout=10 if v2 else 0.5))
-        except subprocess.TimeoutExpired:
-            process.terminate()
-            process.wait(timeout=5)
-            worker_codes.append("terminated")
-    for process in [server, proxy]:
-        if process is not None and process.poll() is None:
-            process.terminate()
-            process.wait(timeout=5)
+    # Workers exit by themselves on JOB_COMPLETE; the proxy has to be stopped.
+    worker_codes = [stop_process(worker, wait_seconds=10) for worker in workers]
+    server_code = stop_process(server)
+    if proxy:
+        stop_process(proxy)
     if capture:
         stop_capture(capture)
     for log in logs:
         log.close()
 
-    # ------------------------------------------------------ measurements ---
     server_text = (run_dir / "server.log").read_text(encoding="utf-8", errors="replace")
-    worker_texts = [p.read_text(encoding="utf-8", errors="replace") for p in sorted(run_dir.glob("worker*.log"))]
     accepted = [int(x) for x in re.findall(r"Accepted Task_ID=(\d+)", server_text)]
-    start_mark = all_joined_at if all_joined_at is not None else t0
     row = {
         "phase": phase, "scenario": scenario, "rep": rep, "seed": seed,
-        "total_completion_time_s": round(done_at - start_mark, 3) if done_at else "",
+        "total_completion_time_s": round(seen["done_at"] - seen["joined_at"], 3) if seen["done_at"] else "",
         "accepted": len(accepted), "unique_accepted": len(set(accepted)),
-        "pcap": pcap_path.name if capture and pcap_path.exists() else "",
-        "run_dir": str(run_dir.relative_to(run_dir.parents[1])),
+        "workers_clean_exit": worker_codes.count(0),
+        "pcap": pcap_path.name if pcap_path.exists() else "",
+        "run_dir": run_dir.relative_to(run_dir.parents[1]).as_posix(),
     }
-    proxy_stats = run_dir / "proxy_stats.json"
-    if proxy_stats.exists():
-        stats = json.loads(proxy_stats.read_text())
-        row["proxy_dropped"] = stats["dropped_to_server"] + stats["dropped_to_worker"]
-        row["proxy_delayed"] = stats["delayed"]
-
-    if v2 and (run_dir / "server_metrics.json").exists():
-        m = json.loads((run_dir / "server_metrics.json").read_text())
-        wstats = [json.loads(p.read_text()) for p in run_dir.glob("worker*_stats.json")]
-        executions = Counter()
-        for path in run_dir.glob("compute_worker*.csv"):
-            executions.update(r["task_id"] for r in read_csv_rows(path))
-        packets = sum(sum(1 for _ in open(p, encoding="utf-8")) - 1 for p in run_dir.glob("packets_*.csv"))
-        idle = [s["worker_idle_time_ms"] for s in wstats]
-        row.update({
-            "server_completion_time_s": m["total_completion_time_s"],
-            "reassigned_task_count": m["reassigned_task_count"],
-            "duplicate_results_dropped": m["duplicate_results_dropped"],
-            "worker_idle_time_ms": round(sum(idle), 1),
-            "worker_idle_time_ms_mean": round(sum(idle) / len(idle), 1) if idle else "",
-            "worker_compute_time_ms": round(sum(s["compute_ms"] for s in wstats), 1),
-            "duplicate_executions": sum(n - 1 for n in executions.values()),
-            "dispatch_retransmissions": m["dispatch_retransmissions"],
-            "result_retransmissions": sum(s["result_retransmissions"] for s in wstats),
-            "stale_results_dropped": m["stale_results_dropped"],
-            "worker_timeouts": m["worker_timeouts"],
-            "joins_rejected": m["joins_rejected"],
-            "dispatch_datagrams_sent": m["dispatch_datagrams_sent"],
-            "packets_logged": packets,
-            "all_targets_found": m["all_targets_found"],
-            "results_abandoned": sum(s["results_abandoned"] for s in wstats),
-            "max_sends_one_result": max((s["max_sends_one_result"] for s in wstats), default=0),
-            "workers_clean_exit": sum(code == 0 for code in worker_codes),
-            "final_t_task_ms": max((w["final_t_task_ms"] for w in m["workers"]), default=""),
-        })
-    elif not v2:
-        row.update(phase1_counts(server_text, worker_texts))
-
-    # --------------------------------------------- acceptance criteria ---
-    checks = {
-        "finished before timeout": not timed_out,
-        "every task accepted exactly once": sorted(accepted) == list(range(1, args.tasks + 1)),
-    }
-    if v2:
-        checks["server exit code 0"] = server.returncode == 0
-        checks["all targets found"] = row.get("all_targets_found") is True
-    if scenario == "baseline" and v2:
-        checks["zero duplicate executions"] = row.get("duplicate_executions") == 0
-    if scn["crash"]:
-        checks["server detected worker timeout"] = (row.get("worker_timeouts") or 0) >= 1
-        checks["pending task(s) reassigned"] = (row.get("reassigned_task_count") or 0) >= 1
-    if scenario == "loss10":
-        checks["duplicate suppression triggered"] = (row.get("duplicate_results_dropped") or 0) >= 1
-    if scenario == "delay150" and v2:
-        checks["workers did not crash (clean exit)"] = row.get("workers_clean_exit") == WORKERS
-        checks["no infinite retransmission"] = row.get("results_abandoned") == 0
-    failed = [name for name, ok in checks.items() if not ok]
+    if (run_dir / "server_metrics.json").exists():      # missing if the server crashed
+        row.update(measure(run_dir))
+    failed = failed_checks(scenario, row, accepted, seen, server_code, args)
     row["passed"] = not failed
     row["failed_checks"] = "; ".join(failed)
     print(f"    {'PASS' if not failed else 'FAIL: ' + row['failed_checks']}  "
@@ -752,8 +715,6 @@ def main():
     parser.add_argument("--base-port", type=int, default=7100, help="first port in proxy mode")
     parser.add_argument("--pcap", choices=["auto", "off"], default="auto")
     parser.add_argument("--pcap-runs", type=int, default=2, help="capture the first N runs of each scenario")
-    parser.add_argument("--crash-replacement", action="store_true",
-                        help="start a 5th worker 1 s after the crash (extra test)")
     parser.add_argument("--timeout", type=float, default=600.0, help="seconds per run")
     parser.add_argument("--out", help="results folder to append to (default: new folder)")
     parser.add_argument("--quick", action="store_true", help="200 tasks x 2000 numbers, 2 repeats")

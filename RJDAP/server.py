@@ -49,7 +49,6 @@ class Worker:
     alive: bool = True
     rtt_ms: int = 0
     task_timeout_ms: int = T_TASK_MIN_MS
-    idle_time: float = 0.0
     tasks_completed: int = 0
 
 
@@ -108,7 +107,6 @@ class RJDAPServer:
         }
         self.pending = deque(self.tasks)
         self.reassign_queue = deque()
-        self.assigned = set()
         self.completed = 0
         self.found_values = []
 
@@ -128,7 +126,6 @@ class RJDAPServer:
         }
         self.first_dispatch_time = None
         self.finish_time = None
-        self.last_tick = time.monotonic()
 
         self.sock = configure_udp_socket(socket.socket(socket.AF_INET, socket.SOCK_DGRAM))
         self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
@@ -235,10 +232,9 @@ class RJDAPServer:
             return
 
         # Attempt-aware ownership: only the current attempt's owner completes it.
-        worker = self.workers_by_address.get(address)
-        if (task.state != ASSIGNED or packet.attempt_num != task.attempt_num
-                or packet.worker_id != task.worker_id or worker is None
-                or worker.worker_id != task.worker_id or task.address != address):
+        is_current = (task.state == ASSIGNED and packet.attempt_num == task.attempt_num
+                      and packet.worker_id == task.worker_id and address == task.address)
+        if not is_current:
             self.metrics["stale_results_dropped"] += 1
             self.send_ack(address, packet)
             self.log(f"Stale/unmatched result for Task_ID={task.task_id} "
@@ -254,10 +250,10 @@ class RJDAPServer:
             self.requeue(task, "claimed match failed verification")
             return
 
+        worker = self.workers_by_id[task.worker_id]
         task.state = COMPLETED
         task.matches = values
         task.completed_ms = now_epoch_ms()
-        self.assigned.discard(task.task_id)
         self.completed += 1
         worker.busy_task = 0
         worker.tasks_completed += 1
@@ -293,7 +289,6 @@ class RJDAPServer:
         if not task.first_dispatch_ms:
             task.first_dispatch_ms = now_epoch_ms()
         worker.busy_task = task.task_id
-        self.assigned.add(task.task_id)
         self.metrics["dispatches"] += 1
         if self.first_dispatch_time is None:
             self.first_dispatch_time = now
@@ -311,7 +306,6 @@ class RJDAPServer:
         task.address = None
         task.dispatch_retries = 0
         task.confirmed = False
-        self.assigned.discard(task.task_id)
         self.reassign_queue.append(task.task_id)
         self.metrics["reassignments"] += 1
         self.log(f"Task_ID={task.task_id} -> REASSIGNMENT_PENDING ({reason})")
@@ -337,49 +331,34 @@ class RJDAPServer:
             self.assign(task, worker, now)
 
     def check_timeouts(self, now):
-        worker_timeout = T_WORKER_MS / 1000.0
         for worker in self.workers_by_id.values():
-            if worker.alive and now - worker.last_heartbeat > worker_timeout:
+            task = self.tasks.get(worker.busy_task)       # None when the worker is idle
+            if worker.alive and now - worker.last_heartbeat > T_WORKER_MS / 1000.0:
                 worker.alive = False
                 self.metrics["worker_timeouts"] += 1
                 self.log(f"Worker_ID={worker.worker_id} timed out (T_worker); marking unavailable")
-                if worker.busy_task:
-                    task = self.tasks[worker.busy_task]
-                    if task.state == ASSIGNED and task.worker_id == worker.worker_id:
-                        self.requeue(task, "T_worker expired")
-                    worker.busy_task = 0
+                if task:
+                    self.requeue(task, "T_worker expired")
+            elif task:
+                self.check_dispatch(task, worker, now)
 
-        hard_limit = T_TASK_HARD_LIMIT_MS / 1000.0
-        for task_id in list(self.assigned):
-            task = self.tasks[task_id]
-            worker = self.workers_by_id.get(task.worker_id)
-            if worker is None or not worker.alive:
-                self.requeue(task, "assigned worker unavailable")
-                continue
-            if task.confirmed:
-                if now - task.confirmed_at > hard_limit:
-                    self.requeue(task, "exceeded T_task hard limit")
-                continue
-            if now - task.last_dispatch < worker.task_timeout_ms / 1000.0:
-                continue
-            if task.dispatch_retries < MAX_DISPATCH_RETRIES:
-                task.dispatch_retries += 1
-                task.last_dispatch = now
-                self.metrics["dispatch_retransmissions"] += 1
-                self.send_dispatch(task)
-                self.log(f"Retransmitted TASK_DISPATCH Task_ID={task.task_id} "
-                         f"(retry {task.dispatch_retries}/{MAX_DISPATCH_RETRIES}, "
-                         f"T_task={worker.task_timeout_ms}ms)")
-            else:
-                self.requeue(task, "MAX_DISPATCH_RETRIES exhausted")
-
-    def account_idle_time(self, now):
-        if self.first_dispatch_time is not None and self.finish_time is None:
-            elapsed = now - self.last_tick
-            for worker in self.workers_by_id.values():
-                if worker.alive and not worker.busy_task:
-                    worker.idle_time += elapsed
-        self.last_tick = now
+    def check_dispatch(self, task, worker, now):
+        """Resend an unconfirmed dispatch every T_task; give the task away after 3 retries."""
+        if task.confirmed:
+            if now - task.confirmed_at > T_TASK_HARD_LIMIT_MS / 1000.0:
+                self.requeue(task, "exceeded T_task hard limit")
+        elif now - task.last_dispatch < worker.task_timeout_ms / 1000.0:
+            return                                        # still waiting
+        elif task.dispatch_retries < MAX_DISPATCH_RETRIES:
+            task.dispatch_retries += 1
+            task.last_dispatch = now
+            self.metrics["dispatch_retransmissions"] += 1
+            self.send_dispatch(task)
+            self.log(f"Retransmitted TASK_DISPATCH Task_ID={task.task_id} "
+                     f"(retry {task.dispatch_retries}/{MAX_DISPATCH_RETRIES}, "
+                     f"T_task={worker.task_timeout_ms}ms)")
+        else:
+            self.requeue(task, "MAX_DISPATCH_RETRIES exhausted")
 
     # ---------------------------------------------------------- main loop ---
     def poll_once(self):
@@ -443,7 +422,7 @@ class RJDAPServer:
         completion = end - self.first_dispatch_time if self.first_dispatch_time is not None else 0.0
         workers = [
             {"worker_id": w.worker_id, "tasks_completed": w.tasks_completed,
-             "server_seen_idle_time_s": round(w.idle_time, 3), "mean_rtt_ms": w.rtt_ms,
+             "mean_rtt_ms": w.rtt_ms,
              "final_t_task_ms": w.task_timeout_ms, "alive_at_end": w.alive}
             for w in self.workers_by_id.values()
         ]
@@ -486,7 +465,6 @@ class RJDAPServer:
                 now = time.monotonic()
                 self.check_timeouts(now)
                 self.dispatch_pending(now)
-                self.account_idle_time(now)
             self.finish_time = time.monotonic()
             self.log(f"ALL TASKS COMPLETE: {self.completed}/{self.task_count} tasks completed.")
             self.linger()
@@ -512,8 +490,6 @@ def main():
     parser.add_argument("--range-size", type=int, default=100)
     parser.add_argument("--targets", type=int, default=16,
                         help="number of target hashes per task (16 -> 522-byte dispatch, 2 fragments)")
-    parser.add_argument("--target", type=int, action="append",
-                        help="explicit target value (repeatable); overrides --targets")
     parser.add_argument("--seed", type=int, default=1, help="seed for choosing the targets")
     parser.add_argument("--max-workers", type=int, default=4)
     parser.add_argument("--fixed-timeout", action="store_true",
@@ -523,7 +499,7 @@ def main():
     parser.add_argument("--packet-log", help="CSV log of every datagram sent/received")
     parser.add_argument("--task-csv", help="CSV of the task distribution")
     args = parser.parse_args()
-    targets = args.target or choose_targets(args.targets, args.seed, args.tasks, args.range_size)
+    targets = choose_targets(args.targets, args.seed, args.tasks, args.range_size)
     server = RJDAPServer(
         args.host, args.port, args.tasks, args.range_size, targets, args.max_workers,
         adaptive=not args.fixed_timeout, linger_seconds=args.linger_seconds,

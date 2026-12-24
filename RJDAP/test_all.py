@@ -1,7 +1,7 @@
 """Test the WHOLE RJDAP project with one command (run it from this RJDAP/ folder):
 
-    python test_all.py            # about 1 minute
-    python test_all.py --full     # also re-runs the full experiments (about 1 hour)
+    python test_all.py            # 1-2 minutes
+    python test_all.py --full     # also re-runs the full experiments (about 20 minutes)
 
 Steps
   1. 38 unit tests  (wire format, checksum, fragmentation, exactly-once rules, timeouts)

@@ -72,7 +72,7 @@ class RJDAPWorker:
         self.max_sends_one_result = 0
         self.stats = {"tasks_computed": 0, "results_acked": 0, "result_retransmissions": 0,
                       "results_abandoned": 0, "fragments_received": 0,
-                      "dispatches_reassembled": 0, "duplicate_fragments": 0}
+                      "dispatches_reassembled": 0}
 
         self.packets = PacketLogger(packet_log, "worker")
         self.stats_file = stats_file
@@ -93,12 +93,26 @@ class RJDAPWorker:
         except OSError:
             pass
 
-    @property
-    def state(self):
+    def receive(self):
+        """Next valid packet from the server, or None (nothing arrived / dropped)."""
+        try:
+            data, source = self.sock.recvfrom(2048)
+        except (socket.timeout, ConnectionResetError):
+            return None
+        if source != self.server:
+            return None
+        try:
+            packet = decode_packet(data)
+        except ProtocolError as exc:
+            self.packets.log("RX", source, data, note=f"dropped: {exc}")
+            self.log(f"Dropped invalid packet: {exc}")
+            return None
+        self.packets.log("RX", source, data)
+        return packet
+
+    def is_idle(self):
         with self.lock:
-            if self.current is not None:
-                return "BUSY"
-            return "RESULT_PENDING" if self.pending else "IDLE"
+            return self.current is None and not self.pending
 
     # ------------------------------------------------------ registration ---
     def register(self):
@@ -108,19 +122,8 @@ class RJDAPWorker:
             self.send(join)
             deadline = time.monotonic() + 0.3
             while time.monotonic() < deadline:
-                try:
-                    data, source = self.sock.recvfrom(2048)
-                except (socket.timeout, ConnectionResetError):
-                    continue
-                if source != self.server:
-                    continue
-                try:
-                    packet = decode_packet(data)
-                except ProtocolError as exc:
-                    self.packets.log("RX", source, data, note=f"dropped: {exc}")
-                    continue
-                self.packets.log("RX", source, data)
-                if packet.message_type != JOIN_ACCEPT:
+                packet = self.receive()
+                if packet is None or packet.message_type != JOIN_ACCEPT:
                     continue
                 worker_id, timeout_ms = unpack_join_accept(packet.payload)
                 if packet.worker_id != worker_id:
@@ -170,43 +173,31 @@ class RJDAPWorker:
                 return True
         return False
 
-    def handle_fragment(self, packet):
+    def handle_dispatch(self, packet):
+        """TASK_DISPATCH or TASK_DISPATCH_FRAG: start the task once it is complete."""
         key = (packet.task_id, packet.attempt_num)
-        self.stats["fragments_received"] += 1
+        is_fragment = packet.message_type == TASK_DISPATCH_FRAG
+        if is_fragment:
+            self.stats["fragments_received"] += 1
         if self.already_handled(key):
             return
+        payload, fragments = packet.payload, 1
         try:
-            index, total, data = unpack_fragment(packet.payload)
-        except ProtocolError as exc:
-            self.log(f"Dropped invalid TASK_DISPATCH_FRAG: {exc}")
-            return
-        before = self.reassembler.duplicates
-        payload = self.reassembler.add(key, index, total, data)
-        self.stats["duplicate_fragments"] += self.reassembler.duplicates - before
-        if payload is not None:
-            self.stats["dispatches_reassembled"] += 1
-            self.start_task(key, payload, fragments=total)
-
-    def handle_dispatch(self, packet):
-        key = (packet.task_id, packet.attempt_num)
-        if not self.already_handled(key):
-            self.start_task(key, packet.payload, fragments=1)
-
-    def start_task(self, key, payload, fragments):
-        try:
+            if is_fragment:
+                index, fragments, data = unpack_fragment(packet.payload)
+                payload = self.reassembler.add(key, index, fragments, data)
+                if payload is None:
+                    return                      # wait for the missing fragments
+                self.stats["dispatches_reassembled"] += 1
             start, end, target_hashes = unpack_task_dispatch(payload)
         except ProtocolError as exc:
-            self.log(f"Dropped invalid TASK_DISPATCH: {exc}")
+            self.log(f"Dropped invalid dispatch: {exc}")
             return
         with self.lock:
-            if key in self.acked or key in self.pending or self.current == key:
+            if self.current is not None:
+                self.log(f"Busy with Task_ID={self.current[0]}; ignoring dispatch of Task_ID={key[0]}")
                 return
-            busy_with = self.current
-            if busy_with is None:
-                self.current = key
-        if busy_with is not None:
-            self.log(f"Busy with Task_ID={busy_with[0]}; ignoring dispatch of Task_ID={key[0]}")
-            return
+            self.current = key
         self.log(f"TASK_DISPATCH: Task_ID={key[0]}, range=[{start},{end}], Attempt={key[1]}, "
                  f"{len(target_hashes)} targets, {fragments} fragment(s) -> BUSY")
         threading.Thread(target=self.compute, args=(key, start, end, target_hashes),
@@ -287,6 +278,7 @@ class RJDAPWorker:
             "max_sends_one_result": self.max_sends_one_result,
             "final_t_retransmit_ms": self.task_timeout_ms,
             "mean_rtt_ms": self.mean_rtt_ms(),
+            "duplicate_fragments": self.reassembler.duplicates,
             **self.stats,
         }
         self.log(f"Exiting ({reason}); stats={stats}")
@@ -303,30 +295,16 @@ class RJDAPWorker:
         try:
             while True:
                 self.retransmit_pending()
-                if (self.state == "IDLE"
+                if (self.is_idle()
                         and time.monotonic() - self.last_activity >= self.idle_exit_seconds):
                     break
-                try:
-                    data, source = self.sock.recvfrom(2048)
-                except (socket.timeout, ConnectionResetError):
+                packet = self.receive()
+                if packet is None:
                     continue
-                if source != self.server:
-                    continue
-                try:
-                    packet = decode_packet(data)
-                except ProtocolError as exc:
-                    self.packets.log("RX", source, data, note=f"dropped: {exc}")
-                    self.log(f"Dropped invalid packet: {exc}")
-                    continue
-                self.packets.log("RX", source, data)
-
                 if packet.message_type in (TASK_DISPATCH, TASK_DISPATCH_FRAG):
                     if packet.worker_id == self.worker_id:
                         self.last_activity = time.monotonic()
-                        if packet.message_type == TASK_DISPATCH:
-                            self.handle_dispatch(packet)
-                        else:
-                            self.handle_fragment(packet)
+                        self.handle_dispatch(packet)
                 elif packet.message_type == ACK_RESULT:
                     self.last_activity = time.monotonic()
                     self.handle_ack(packet)
