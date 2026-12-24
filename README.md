@@ -41,6 +41,7 @@ The full specification, including state machines and error handling, is in [`RJD
 
 ```
 .
+├── README.txt                   Submission notes: demo video link, how to run
 ├── RJDAP_Mini_RFC_v3.pdf        Protocol specification
 ├── RJDAP_Technical_Report.pdf   Methodology, results and analysis
 ├── RJDAP_Presentation.pptx      Project presentation
@@ -54,13 +55,14 @@ The full specification, including state machines and error handling, is in [`RJD
     ├── tests/
     │   ├── test_rjdap.py        Unit tests
     │   └── run_baseline.py      End-to-end test: 1 server, 4 workers, 1000 tasks
-    └── results/20261209-015527_seed7/
-                                 Results used in the report: logs, pcaps, raw CSVs, plots
+    └── results/
+        ├── 20261209-015527_seed7/                 Windows, seeded proxy: logs, pcaps, CSVs, plots
+        └── 20261224-194347_linux_netem_seed7/     Ubuntu, real tc/netem: the same, plus terminal output
 ```
 
 ## Requirements
 
-- Python 3.8 or newer (standard library only)
+- Python 3.10 or newer (standard library only)
 - Optional: `matplotlib` for plots, Wireshark / `dumpcap` (Windows) or `tcpdump` (Linux) for packet captures, `iproute2` (`tc`) for real netem on Linux
 
 ## Quick start
@@ -72,7 +74,7 @@ cd RJDAP
 python test_all.py
 ```
 
-This runs the unit tests, the 1000-task baseline, and the four required scenarios (baseline, worker crash, 10 % loss, 150 ms delay) on a small workload, checking every acceptance criterion. It takes about a minute and ends with `ALL TESTS PASSED`.
+This runs the unit tests, the 1000-task baseline, and the four required scenarios (baseline, worker crash, 10 % loss, 150 ms delay) on a small workload, checking every acceptance criterion. It takes one to two minutes and ends with `ALL TESTS PASSED`.
 
 ## Running manually
 
@@ -141,6 +143,33 @@ sudo tc filter add dev lo protocol ip parent 1:0 prio 3 u32 \
 
 sudo tc qdisc del dev lo root                          # remove
 ```
+
+The script applies and removes each qdisc itself, and exits with code 1 if any scenario fails a check:
+
+```bash
+chmod +x run_experiments.sh
+sudo ./run_experiments.sh                                # 7 scenarios x 5 runs
+sudo ./run_experiments.sh --quick                        # small workload, 2 runs
+sudo SCENARIOS="baseline crash loss10 delay150" ./run_experiments.sh
+```
+
+### Linux results (real netem)
+
+All 7 scenarios × 5 runs also passed on Ubuntu 26.04 (WSL2) with real `tc netem`: **35/35**. The evidence is in `RJDAP/results/20261224-194347_linux_netem_seed7/`:
+
+- `console_output.txt` — the full terminal output, from the Ubuntu version to `ALL SCENARIOS PASSED`
+- `qdisc_<scenario>.txt` — the netem rule that was active in each scenario
+- `runs.csv`, `summary.md`, `plots/`, and per run the logs, CSVs and pcaps
+
+To repeat it on Windows, install Ubuntu with `wsl --install -d Ubuntu`, then inside Ubuntu:
+
+```bash
+sudo apt update && sudo apt install -y tcpdump
+cd RJDAP
+sudo ./run_experiments.sh --quick
+```
+
+The table above comes from the Windows 11 runs with the seeded proxy. The code was shortened after those runs without changing the protocol; the Linux runs used the shortened code.
 
 ### Packet capture example
 
