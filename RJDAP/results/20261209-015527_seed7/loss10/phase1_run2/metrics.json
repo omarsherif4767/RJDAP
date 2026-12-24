@@ -1,8 +1,0 @@
-{
-  "proxy": {
-    "forwarded": 3624,
-    "dropped_to_server": 135,
-    "dropped_to_worker": 250,
-    "delayed": 0
-  }
-}

@@ -55,7 +55,7 @@ The full specification, including state machines and error handling, is in [`RJD
     ├── tests/
     │   ├── test_rjdap.py        Unit tests
     │   └── run_baseline.py      End-to-end test: 1 server, 4 workers, 1000 tasks
-    └── results/
+    └── results/                 Start with results/README.md: all results on one page
         ├── 20261209-015527_seed7/                 Windows, seeded proxy: logs, pcaps, CSVs, plots
         └── 20261224-194347_linux_netem_seed7/     Ubuntu, real tc/netem: the same, plus terminal output
 ```

@@ -12,6 +12,7 @@ WHAT PHASE 3 ASKS FOR, AND WHERE IT IS
   Code                        RJDAP/  (server.py, worker.py, rjdap/protocol.py, tests/)
   Reproducible scripts        RJDAP/run_experiments.py   any OS, seeded loss/delay proxy
                               RJDAP/run_experiments.sh   Linux, real tc/netem
+  RESULTS, START HERE         RJDAP/results/README.md   (all results on one page)
   Results, Linux with netem   RJDAP/results/20261224-194347_linux_netem_seed7/
   Results, Windows with proxy RJDAP/results/20261209-015527_seed7/
                               runs.csv (75 runs), summary.md, plots/, and per run the logs,

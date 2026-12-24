@@ -3,5 +3,6 @@ __pycache__/
 RJDAP/logs/
 # only the official results folder (used in the report) is kept
 RJDAP/results/*
+!RJDAP/results/README.md
 !RJDAP/results/20261209-015527_seed7/
 !RJDAP/results/20261224-194347_linux_netem_seed7/
