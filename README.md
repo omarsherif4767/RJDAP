@@ -8,6 +8,8 @@ The workload is a distributed hash search: each task covers a range of integers,
 
 **Demo video:** link to be added
 
+**Project files:** [Google Drive folder](https://drive.google.com/drive/folders/13zwXmUAvrAI_PTa4TDg8mWTuPYyr_EOa)
+
 ---
 
 ## Features
