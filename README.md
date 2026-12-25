@@ -43,7 +43,7 @@ The full specification, including state machines and error handling, is in [`RJD
 .
 ├── README.txt                   Submission notes: demo video link, how to run
 ├── RJDAP_Mini_RFC_v3.pdf        Protocol specification
-├── RJDAP_Technical_Report.pdf   Methodology, results and analysis
+├── RJDAP_Test_Report.pdf        What we did and the test results, with screenshots
 ├── RJDAP_Presentation.pptx      Project presentation
 └── RJDAP/
     ├── rjdap/protocol.py        Wire format, CRC32, fragmentation, packet logging
@@ -52,6 +52,7 @@ The full specification, including state machines and error handling, is in [`RJD
     ├── run_experiments.py       Experiment runner (loss/delay proxy, CSVs, plots)
     ├── run_experiments.sh       Experiment runner for Linux with tc/netem
     ├── dashboard.py             Live dashboard (its page is in dashboard/)
+    ├── wireshark/rjdap.lua      Wireshark decoder: shows RJDAP message names
     ├── test_all.py              Runs the complete test suite
     ├── tests/
     │   ├── test_rjdap.py        Unit tests
@@ -143,7 +144,7 @@ Each scenario was run five times (seeds 7–11). Values are medians for the fina
 | 20 % loss | 39.56 s | 14 | 9 |
 | 150 ms delayed ACKs | 43.89 s | 0 | 0 |
 
-Under 10 % loss the final protocol finished in 19.1 s against 27.2 s for the Phase 1 prototype. Full results, plots and discussion are in the [technical report](RJDAP_Technical_Report.pdf); the raw data is in `RJDAP/results/20261209-015527_seed7/`.
+Under 10 % loss the final protocol finished in 19.1 s against 27.2 s for the Phase 1 prototype. The results are explained with screenshots in the [test report](RJDAP_Test_Report.pdf); the raw data is in `RJDAP/results/20261209-015527_seed7/`.
 
 ### Network impairment (Linux)
 
@@ -190,7 +191,7 @@ The table above comes from the Windows 11 runs with the seeded proxy. The code w
 
 ### Packet capture example
 
-`RJDAP/results/20261209-015527_seed7/loss10/phase2_run1/capture.pcap`, frames 210–262 (Task 22): an `ACK_RESULT` is lost, the worker retransmits `TASK_RESULT` after 200 ms, and the server discards the duplicate and acknowledges again. This trace is analysed in section 7 and Appendix B of the Mini-RFC.
+`RJDAP/results/20261209-015527_seed7/loss10/phase2_run1/capture.pcap`, frames 210–262 (Task 22): an `ACK_RESULT` is lost, the worker retransmits `TASK_RESULT` after 200 ms, and the server discards the duplicate and acknowledges again. To see message names, open it with `Wireshark -X lua_script:RJDAP/wireshark/rjdap.lua` and filter `rjdap.task == 22`. This trace is analysed in section 7 and Appendix B of the Mini-RFC.
 
 ## Course deliverables
 
@@ -198,4 +199,4 @@ The table above comes from the Windows 11 runs with the seeded proxy. The code w
 |-------|-------------|----------|
 | 1 — Prototype | Working client/server exchange and baseline test | `RJDAP/tests/run_baseline.py` |
 | 2 — Features & tests | Full implementation, logs, pcaps, netem commands, raw CSVs, updated Mini-RFC | `RJDAP/`, `RJDAP/results/…`, `RJDAP_Mini_RFC_v3.pdf` |
-| 3 — Final | Experiments, technical report, presentation, demo video | `RJDAP_Technical_Report.pdf`, `RJDAP_Presentation.pptx` |
+| 3 — Final | Experiments, test report, presentation, demo video | `RJDAP_Test_Report.pdf`, `RJDAP_Presentation.pptx` |

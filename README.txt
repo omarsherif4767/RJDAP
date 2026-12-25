@@ -7,7 +7,7 @@ CODE REPOSITORY (with commit history):  https://github.com/omarsherif4767/RJDAP
 
 WHAT PHASE 3 ASKS FOR, AND WHERE IT IS
   Final Mini-RFC              RJDAP_Mini_RFC_v3.pdf
-  Technical report            RJDAP_Technical_Report.pdf
+  Test report                 RJDAP_Test_Report.pdf
   Presentation slides         RJDAP_Presentation.pptx
   Code                        RJDAP/  (server.py, worker.py, rjdap/protocol.py, tests/)
   Reproducible scripts        RJDAP/run_experiments.py   any OS, seeded loss/delay proxy
